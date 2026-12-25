@@ -309,7 +309,7 @@ async def upload_video(
 
     try:
         resp = requests.post(
-            "https://upload.upload.imagekit.io/api/v1/files/upload",
+            "https://upload.imagekit.io/api/v1/files/upload",
             auth=(IMAGEKIT_PRIVATE_KEY, ""),
             files={"file": (safe_name, content, file.content_type)},
             data={
