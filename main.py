@@ -1,70 +1,80 @@
 import os
-import sqlite3
 import uuid
 import hashlib
-import shutil
 from datetime import datetime
 from typing import Optional
 
+import requests
+import psycopg2
+from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header, Depends
-from fastapi.responses import HTMLResponse, FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="YouTok")
 
-os.makedirs("uploads", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
-
-DB_PATH = "youtok.db"
+DATABASE_URL = os.getenv("DATABASE_URL")
+IMAGEKIT_URL_ENDPOINT = os.getenv("IMAGEKIT_URL_ENDPOINT", "")
+IMAGEKIT_PUBLIC_KEY = os.getenv("IMAGEKIT_PUBLIC_KEY", "")
+IMAGEKIT_PRIVATE_KEY = os.getenv("IMAGEKIT_PRIVATE_KEY", "")
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+    if not DATABASE_URL:
+        raise RuntimeError("Не задана переменная окружения DATABASE_URL")
+    dsn = DATABASE_URL
+    if "sslmode=" not in dsn:
+        sep = "&" if "?" in dsn else "?"
+        dsn = f"{dsn}{sep}sslmode=require"
+    return psycopg2.connect(dsn, cursor_factory=RealDictCursor)
 
 
 def init_db():
+    if not DATABASE_URL:
+        return
     conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            nickname TEXT NOT NULL,
-            password_hash TEXT NOT NULL,
-            api_key TEXT UNIQUE NOT NULL,
-            token TEXT,
-            created_at TEXT NOT NULL
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS videos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            filename TEXT NOT NULL,
-            description TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS likes (
-            user_id INTEGER NOT NULL,
-            video_id INTEGER NOT NULL,
-            PRIMARY KEY (user_id, video_id)
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS follows (
-            follower_id INTEGER NOT NULL,
-            following_id INTEGER NOT NULL,
-            PRIMARY KEY (follower_id, following_id)
-        )
-    """)
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                nickname TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                api_key TEXT UNIQUE NOT NULL,
+                token TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS videos (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                video_url TEXT NOT NULL,
+                description TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
+            ALTER TABLE videos ADD COLUMN IF NOT EXISTS video_url TEXT
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS likes (
+                user_id INTEGER NOT NULL,
+                video_id INTEGER NOT NULL,
+                PRIMARY KEY (user_id, video_id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS follows (
+                follower_id INTEGER NOT NULL,
+                following_id INTEGER NOT NULL,
+                PRIMARY KEY (follower_id, following_id)
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 init_db()
@@ -81,9 +91,13 @@ def get_current_user(authorization: Optional[str] = Header(None)):
     if not token:
         return None
     conn = get_db()
-    user = conn.execute("SELECT * FROM users WHERE token = ?", (token,)).fetchone()
-    conn.close()
-    return dict(user) if user else None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM users WHERE token = %s", (token,))
+        user = cur.fetchone()
+        return dict(user) if user else None
+    finally:
+        conn.close()
 
 
 class AuthRequest(BaseModel):
@@ -107,44 +121,55 @@ def register(data: AuthRequest):
         raise HTTPException(status_code=400, detail="Пароль должен быть от 4 символов")
 
     conn = get_db()
-    existing = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
-    if existing:
-        conn.close()
-        raise HTTPException(status_code=400, detail="Этот юзернейм уже занят")
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail="Этот юзернейм уже занят")
 
-    token = uuid.uuid4().hex
-    api_key = "ytk_" + uuid.uuid4().hex
-    now = datetime.utcnow().isoformat()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO users (username, nickname, password_hash, api_key, token, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (username, nickname, hash_password(data.password), api_key, token, now)
-    )
-    user_id = cur.lastrowid
-    conn.commit()
-    user = conn.execute("SELECT id, username, nickname, api_key, token FROM users WHERE id = ?", (user_id,)).fetchone()
-    conn.close()
-    return dict(user)
+        token = uuid.uuid4().hex
+        api_key = "ytk_" + uuid.uuid4().hex
+        now = datetime.utcnow().isoformat()
+        cur.execute(
+            """
+            INSERT INTO users (username, nickname, password_hash, api_key, token, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING id, username, nickname, api_key, token
+            """,
+            (username, nickname, hash_password(data.password), api_key, token, now)
+        )
+        user = cur.fetchone()
+        conn.commit()
+        return dict(user)
+    finally:
+        conn.close()
 
 
 @app.post("/api/login")
 def login(data: AuthRequest):
     username = data.username.strip().lower()
     conn = get_db()
-    user = conn.execute(
-        "SELECT * FROM users WHERE username = ? AND password_hash = ?",
-        (username, hash_password(data.password))
-    ).fetchone()
-    if not user:
-        conn.close()
-        raise HTTPException(status_code=401, detail="Неверный юзернейм или пароль")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT * FROM users WHERE username = %s AND password_hash = %s",
+            (username, hash_password(data.password))
+        )
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(status_code=401, detail="Неверный юзернейм или пароль")
 
-    token = uuid.uuid4().hex
-    conn.execute("UPDATE users SET token = ? WHERE id = ?", (token, user["id"]))
-    conn.commit()
-    updated = conn.execute("SELECT id, username, nickname, api_key, token FROM users WHERE id = ?", (user["id"],)).fetchone()
-    conn.close()
-    return dict(updated)
+        token = uuid.uuid4().hex
+        cur.execute("UPDATE users SET token = %s WHERE id = %s", (token, user["id"]))
+        conn.commit()
+        cur.execute(
+            "SELECT id, username, nickname, api_key, token FROM users WHERE id = %s",
+            (user["id"],)
+        )
+        updated = cur.fetchone()
+        return dict(updated)
+    finally:
+        conn.close()
 
 
 @app.get("/api/me")
@@ -152,25 +177,35 @@ def get_me(user=Depends(get_current_user)):
     if not user:
         raise HTTPException(status_code=401, detail="Не авторизован")
     conn = get_db()
-    followers_count = conn.execute("SELECT COUNT(*) as c FROM follows WHERE following_id = ?", (user["id"],)).fetchone()["c"]
-    following_count = conn.execute("SELECT COUNT(*) as c FROM follows WHERE follower_id = ?", (user["id"],)).fetchone()["c"]
-    likes_received = conn.execute("""
-        SELECT COUNT(*) as c FROM likes
-        JOIN videos ON likes.video_id = videos.id
-        WHERE videos.user_id = ?
-    """, (user["id"],)).fetchone()["c"]
-    videos = conn.execute("SELECT id, filename, description, created_at FROM videos WHERE user_id = ? ORDER BY id DESC", (user["id"],)).fetchall()
-    conn.close()
-    return {
-        "id": user["id"],
-        "username": user["username"],
-        "nickname": user["nickname"],
-        "api_key": user["api_key"],
-        "followers": followers_count,
-        "following": following_count,
-        "likes": likes_received,
-        "videos": [dict(v) for v in videos]
-    }
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) AS c FROM follows WHERE following_id = %s", (user["id"],))
+        followers_count = cur.fetchone()["c"]
+        cur.execute("SELECT COUNT(*) AS c FROM follows WHERE follower_id = %s", (user["id"],))
+        following_count = cur.fetchone()["c"]
+        cur.execute("""
+            SELECT COUNT(*) AS c FROM likes
+            JOIN videos ON likes.video_id = videos.id
+            WHERE videos.user_id = %s
+        """, (user["id"],))
+        likes_received = cur.fetchone()["c"]
+        cur.execute(
+            "SELECT id, video_url, description, created_at FROM videos WHERE user_id = %s ORDER BY id DESC",
+            (user["id"],)
+        )
+        videos = cur.fetchall()
+        return {
+            "id": user["id"],
+            "username": user["username"],
+            "nickname": user["nickname"],
+            "api_key": user["api_key"],
+            "followers": followers_count,
+            "following": following_count,
+            "likes": likes_received,
+            "videos": [dict(v) for v in videos]
+        }
+    finally:
+        conn.close()
 
 
 @app.post("/api/profile/update")
@@ -185,50 +220,71 @@ def update_profile(data: UpdateProfileRequest, user=Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="Введите никнейм")
 
     conn = get_db()
-    conflict = conn.execute("SELECT id FROM users WHERE username = ? AND id != ?", (new_username, user["id"])).fetchone()
-    if conflict:
-        conn.close()
-        raise HTTPException(status_code=400, detail="Этот юзернейм уже занят")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id FROM users WHERE username = %s AND id != %s",
+            (new_username, user["id"])
+        )
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail="Этот юзернейм уже занят")
 
-    conn.execute("UPDATE users SET username = ?, nickname = ? WHERE id = ?", (new_username, new_nickname, user["id"]))
-    conn.commit()
-    conn.close()
-    return {"status": "ok", "username": new_username, "nickname": new_nickname}
+        cur.execute(
+            "UPDATE users SET username = %s, nickname = %s WHERE id = %s",
+            (new_username, new_nickname, user["id"])
+        )
+        conn.commit()
+        return {"status": "ok", "username": new_username, "nickname": new_nickname}
+    finally:
+        conn.close()
 
 
 @app.get("/api/users/{target_id}")
 def get_user_profile(target_id: int, current_user=Depends(get_current_user)):
     conn = get_db()
-    target = conn.execute("SELECT id, username, nickname FROM users WHERE id = ?", (target_id,)).fetchone()
-    if not target:
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT id, username, nickname FROM users WHERE id = %s", (target_id,))
+        target = cur.fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        cur.execute("SELECT COUNT(*) AS c FROM follows WHERE following_id = %s", (target_id,))
+        followers_count = cur.fetchone()["c"]
+        cur.execute("SELECT COUNT(*) AS c FROM follows WHERE follower_id = %s", (target_id,))
+        following_count = cur.fetchone()["c"]
+        cur.execute("""
+            SELECT COUNT(*) AS c FROM likes
+            JOIN videos ON likes.video_id = videos.id
+            WHERE videos.user_id = %s
+        """, (target_id,))
+        likes_received = cur.fetchone()["c"]
+        cur.execute(
+            "SELECT id, video_url, description, created_at FROM videos WHERE user_id = %s ORDER BY id DESC",
+            (target_id,)
+        )
+        videos = cur.fetchall()
+
+        is_following = False
+        if current_user:
+            cur.execute(
+                "SELECT 1 FROM follows WHERE follower_id = %s AND following_id = %s",
+                (current_user["id"], target_id)
+            )
+            is_following = bool(cur.fetchone())
+
+        return {
+            "id": target["id"],
+            "username": target["username"],
+            "nickname": target["nickname"],
+            "followers": followers_count,
+            "following": following_count,
+            "likes": likes_received,
+            "is_following": is_following,
+            "videos": [dict(v) for v in videos]
+        }
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
-
-    followers_count = conn.execute("SELECT COUNT(*) as c FROM follows WHERE following_id = ?", (target_id,)).fetchone()["c"]
-    following_count = conn.execute("SELECT COUNT(*) as c FROM follows WHERE follower_id = ?", (target_id,)).fetchone()["c"]
-    likes_received = conn.execute("""
-        SELECT COUNT(*) as c FROM likes
-        JOIN videos ON likes.video_id = videos.id
-        WHERE videos.user_id = ?
-    """, (target_id,)).fetchone()["c"]
-    videos = conn.execute("SELECT id, filename, description, created_at FROM videos WHERE user_id = ? ORDER BY id DESC", (target_id,)).fetchall()
-
-    is_following = False
-    if current_user:
-        f = conn.execute("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?", (current_user["id"], target_id)).fetchone()
-        is_following = bool(f)
-
-    conn.close()
-    return {
-        "id": target["id"],
-        "username": target["username"],
-        "nickname": target["nickname"],
-        "followers": followers_count,
-        "following": following_count,
-        "likes": likes_received,
-        "is_following": is_following,
-        "videos": [dict(v) for v in videos]
-    }
 
 
 @app.post("/api/videos/upload")
@@ -241,58 +297,98 @@ async def upload_video(
         raise HTTPException(status_code=401, detail="Войдите в аккаунт для загрузки видео")
     if not file.content_type or not file.content_type.startswith("video/"):
         raise HTTPException(status_code=400, detail="Разрешены только видеофайлы")
+    if not IMAGEKIT_PRIVATE_KEY:
+        raise HTTPException(status_code=500, detail="Не настроен IMAGEKIT_PRIVATE_KEY")
 
     ext = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
     safe_name = f"{uuid.uuid4().hex}{ext}"
-    file_path = os.path.join("uploads", safe_name)
 
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Пустой видеофайл")
+
+    try:
+        resp = requests.post(
+            "https://upload.upload.imagekit.io/api/v1/files/upload",
+            auth=(IMAGEKIT_PRIVATE_KEY, ""),
+            files={"file": (safe_name, content, file.content_type)},
+            data={
+                "fileName": safe_name,
+                "folder": "/youtok_videos",
+            },
+            timeout=120,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка загрузки в ImageKit: {exc}")
+
+    if resp.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail=f"ImageKit вернул ошибку: {resp.text}")
+
+    payload = resp.json()
+    video_url = payload.get("url")
+    if not video_url:
+        raise HTTPException(status_code=502, detail="ImageKit не вернул URL видео")
 
     conn = get_db()
-    now = datetime.utcnow().isoformat()
-    conn.execute(
-        "INSERT INTO videos (user_id, filename, description, created_at) VALUES (?, ?, ?, ?)",
-        (user["id"], safe_name, description.strip(), now)
-    )
-    conn.commit()
-    conn.close()
-    return {"status": "ok"}
+    try:
+        cur = conn.cursor()
+        now = datetime.utcnow().isoformat()
+        cur.execute(
+            "INSERT INTO videos (user_id, video_url, description, created_at) VALUES (%s, %s, %s, %s)",
+            (user["id"], video_url, description.strip(), now)
+        )
+        conn.commit()
+        return {"status": "ok", "url": video_url}
+    finally:
+        conn.close()
 
 
 @app.get("/api/feed")
 def get_feed(user=Depends(get_current_user)):
     conn = get_db()
-    rows = conn.execute("""
-        SELECT videos.id, videos.filename, videos.description, videos.created_at,
-               users.id as author_id, users.username as author_username, users.nickname as author_nickname
-        FROM videos
-        JOIN users ON videos.user_id = users.id
-        ORDER BY videos.id DESC
-    """).fetchall()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT videos.id, videos.video_url, videos.description, videos.created_at,
+                   users.id AS author_id, users.username AS author_username, users.nickname AS author_nickname
+            FROM videos
+            JOIN users ON videos.user_id = users.id
+            ORDER BY videos.id DESC
+        """)
+        rows = cur.fetchall()
 
-    result = []
-    for r in rows:
-        vid = r["id"]
-        likes_count = conn.execute("SELECT COUNT(*) as c FROM likes WHERE video_id = ?", (vid,)).fetchone()["c"]
-        liked = False
-        is_following = False
-        if user:
-            liked = bool(conn.execute("SELECT 1 FROM likes WHERE user_id = ? AND video_id = ?", (user["id"], vid)).fetchone())
-            is_following = bool(conn.execute("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?", (user["id"], r["author_id"])).fetchone())
-        result.append({
-            "id": vid,
-            "url": f"/uploads/{r['filename']}",
-            "description": r["description"],
-            "author_id": r["author_id"],
-            "author_username": r["author_username"],
-            "author_nickname": r["author_nickname"],
-            "likes_count": likes_count,
-            "liked": liked,
-            "is_following": is_following
-        })
-    conn.close()
-    return result
+        result = []
+        for r in rows:
+            vid = r["id"]
+            cur.execute("SELECT COUNT(*) AS c FROM likes WHERE video_id = %s", (vid,))
+            likes_count = cur.fetchone()["c"]
+            liked = False
+            is_following = False
+            if user:
+                cur.execute(
+                    "SELECT 1 FROM likes WHERE user_id = %s AND video_id = %s",
+                    (user["id"], vid)
+                )
+                liked = bool(cur.fetchone())
+                cur.execute(
+                    "SELECT 1 FROM follows WHERE follower_id = %s AND following_id = %s",
+                    (user["id"], r["author_id"])
+                )
+                is_following = bool(cur.fetchone())
+            result.append({
+                "id": vid,
+                "url": r["video_url"],
+                "description": r["description"],
+                "author_id": r["author_id"],
+                "author_username": r["author_username"],
+                "author_nickname": r["author_nickname"],
+                "likes_count": likes_count,
+                "liked": liked,
+                "is_following": is_following
+            })
+        return result
+    finally:
+        conn.close()
 
 
 @app.post("/api/videos/{video_id}/like")
@@ -300,17 +396,31 @@ def toggle_like(video_id: int, user=Depends(get_current_user)):
     if not user:
         raise HTTPException(status_code=401, detail="Нужна авторизация")
     conn = get_db()
-    existing = conn.execute("SELECT 1 FROM likes WHERE user_id = ? AND video_id = ?", (user["id"], video_id)).fetchone()
-    if existing:
-        conn.execute("DELETE FROM likes WHERE user_id = ? AND video_id = ?", (user["id"], video_id))
-        liked = False
-    else:
-        conn.execute("INSERT INTO likes (user_id, video_id) VALUES (?, ?)", (user["id"], video_id))
-        liked = True
-    conn.commit()
-    count = conn.execute("SELECT COUNT(*) as c FROM likes WHERE video_id = ?", (video_id,)).fetchone()["c"]
-    conn.close()
-    return {"liked": liked, "likes_count": count}
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM likes WHERE user_id = %s AND video_id = %s",
+            (user["id"], video_id)
+        )
+        existing = cur.fetchone()
+        if existing:
+            cur.execute(
+                "DELETE FROM likes WHERE user_id = %s AND video_id = %s",
+                (user["id"], video_id)
+            )
+            liked = False
+        else:
+            cur.execute(
+                "INSERT INTO likes (user_id, video_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (user["id"], video_id)
+            )
+            liked = True
+        conn.commit()
+        cur.execute("SELECT COUNT(*) AS c FROM likes WHERE video_id = %s", (video_id,))
+        count = cur.fetchone()["c"]
+        return {"liked": liked, "likes_count": count}
+    finally:
+        conn.close()
 
 
 @app.post("/api/users/{target_id}/follow")
@@ -320,16 +430,29 @@ def toggle_follow(target_id: int, user=Depends(get_current_user)):
     if user["id"] == target_id:
         raise HTTPException(status_code=400, detail="Нельзя подписаться на себя")
     conn = get_db()
-    existing = conn.execute("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?", (user["id"], target_id)).fetchone()
-    if existing:
-        conn.execute("DELETE FROM follows WHERE follower_id = ? AND following_id = ?", (user["id"], target_id))
-        following = False
-    else:
-        conn.execute("INSERT INTO follows (follower_id, following_id) VALUES (?, ?)", (user["id"], target_id))
-        following = True
-    conn.commit()
-    conn.close()
-    return {"following": following}
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM follows WHERE follower_id = %s AND following_id = %s",
+            (user["id"], target_id)
+        )
+        existing = cur.fetchone()
+        if existing:
+            cur.execute(
+                "DELETE FROM follows WHERE follower_id = %s AND following_id = %s",
+                (user["id"], target_id)
+            )
+            following = False
+        else:
+            cur.execute(
+                "INSERT INTO follows (follower_id, following_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (user["id"], target_id)
+            )
+            following = True
+        conn.commit()
+        return {"following": following}
+    finally:
+        conn.close()
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -737,7 +860,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="video-grid">
           ${currentUser.videos.map(v => `
             <div class="grid-item">
-              <video src="/uploads/${v.filename}" muted></video>
+              <video src="${v.video_url}" muted></video>
             </div>
           `).join("")}
         </div>
@@ -776,7 +899,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="video-grid">
           ${u.videos.map(v => `
             <div class="grid-item">
-              <video src="/uploads/${v.filename}" muted></video>
+              <video src="${v.video_url}" muted></video>
             </div>
           `).join("")}
         </div>
